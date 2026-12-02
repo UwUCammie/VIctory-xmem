@@ -20,7 +20,7 @@ pub(crate) mod ahead;
 pub(crate) mod ledger;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -972,14 +972,24 @@ pub(crate) fn let_go_idle() {
 
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
 /// the host, not in title memory, which stays as it was.
-static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+/// Read on every texture lookup across all translating threads and only written
+/// on first host copy/resolve or release, so a `RwLock` avoids serializing them.
+static HOST_WRITTEN: RwLock<Option<std::collections::HashSet<usize>>> = RwLock::new(None);
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
+    let key = resource as usize;
+    if HOST_WRITTEN
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|set| set.contains(&key))
+    {
+        return;
+    }
     let new = {
-        let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-        set.get_or_insert_with(Default::default)
-            .insert(resource as usize)
+        let mut set = HOST_WRITTEN.write().unwrap_or_else(|e| e.into_inner());
+        set.get_or_insert_with(Default::default).insert(key)
     };
     // Diagnostics (run 177): where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
@@ -993,7 +1003,7 @@ pub(crate) fn host_written(resource: This) {
         let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
         if !at.is_null() && bytes > 0 {
             HOST_WRITTEN_AT
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(
                     at as u64,
@@ -1022,8 +1032,8 @@ pub(crate) fn host_written(resource: This) {
 /// The title memory of textures the host copied into, by address: bytes
 /// and description words 4, 6, 7 and 8 (width, height, layers and levels,
 /// format).
-static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>> =
-    Mutex::new(std::collections::BTreeMap::new());
+static HOST_WRITTEN_AT: RwLock<std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>> =
+    RwLock::new(std::collections::BTreeMap::new());
 
 /// A texture the title placed at `address` (description words `desc`) was
 /// made: says so once if it lies in the memory of a texture the host
@@ -1033,7 +1043,7 @@ static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u3
 /// them.
 pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
     let hit = {
-        let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let map = HOST_WRITTEN_AT.read().unwrap_or_else(|e| e.into_inner());
         map.range(..=address)
             .next_back()
             .filter(|(at, d)| address < **at + d.0)
@@ -1068,9 +1078,17 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
 /// at that address the title copies into stays the one the views placed
 /// there read.
 pub(crate) fn host_written_view(view: This) {
-    let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    set.get_or_insert_with(Default::default)
-        .insert(view as usize);
+    let key = view as usize;
+    if HOST_WRITTEN
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|set| set.contains(&key))
+    {
+        return;
+    }
+    let mut set = HOST_WRITTEN.write().unwrap_or_else(|e| e.into_inner());
+    set.get_or_insert_with(Default::default).insert(key);
 }
 
 /// Whether the host GPU wrote `resource` by a copy or resolve
@@ -1078,7 +1096,7 @@ pub(crate) fn host_written_view(view: This) {
 /// memory.
 pub(crate) fn host_wrote(resource: usize) -> bool {
     HOST_WRITTEN
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .is_some_and(|set| set.contains(&resource))
@@ -1090,13 +1108,22 @@ pub(crate) fn forget(resource: usize) {
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
     }
-    let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    let written = set.as_mut().is_some_and(|set| set.remove(&resource));
+    let written = if HOST_WRITTEN
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|set| set.contains(&resource))
+    {
+        let mut set = HOST_WRITTEN.write().unwrap_or_else(|e| e.into_inner());
+        set.as_mut().is_some_and(|set| set.remove(&resource))
+    } else {
+        false
+    };
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
     if written {
         HOST_WRITTEN_AT
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|_, d| d.5 != resource);
         if let Some(map) = COPY_ORIGINS
@@ -1208,11 +1235,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         view.record_same_list(list);
         list.sync_placed_view(view);
     }
-    let host_written = HOST_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|set| set.contains(&(resource as usize)));
+    let host_written = host_wrote(resource as usize);
     // shortcut: a texture the host copied into keeps the host's contents
     // even if the title later writes its memory too. With
     // `VICTORY_KEEP_GPU_WRITTEN` works level by level: the levels copies
