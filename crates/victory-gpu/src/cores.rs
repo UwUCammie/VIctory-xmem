@@ -207,22 +207,21 @@ pub(crate) fn frame_priority() -> Option<i32> {
 }
 
 /// Optional priority for list-translating worker threads (`victory-list-*`):
-/// `VICTORY_LISTS_PRIORITY`, falling back to `VICTORY_FRAME_PRIORITY`, else
-/// `None` (keeps the default `BELOW_NORMAL = -1`).
+/// `VICTORY_LISTS_PRIORITY` only; does not inherit `VICTORY_FRAME_PRIORITY`
+/// because raising 10+ translator threads starves the title's own threads on
+/// 8-core CPUs. Unset keeps the default `BELOW_NORMAL = -1`.
 pub(crate) fn lists_priority() -> Option<i32> {
     static PRIORITY: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
     *PRIORITY.get_or_init(|| {
-        if let Ok(raw) = std::env::var("VICTORY_LISTS_PRIORITY") {
-            let parsed = parse_priority(&raw);
-            if parsed.is_none() && !raw.trim().is_empty() {
-                tracing::warn!(
-                    value = raw,
-                    "VICTORY_LISTS_PRIORITY ignored: expected one of -15, -2, -1, 0, 1, 2, 15"
-                );
-            }
-            return parsed;
+        let raw = std::env::var("VICTORY_LISTS_PRIORITY").ok()?;
+        let parsed = parse_priority(&raw);
+        if parsed.is_none() && !raw.trim().is_empty() {
+            tracing::warn!(
+                value = raw,
+                "VICTORY_LISTS_PRIORITY ignored: expected one of -15, -2, -1, 0, 1, 2, 15"
+            );
         }
-        frame_priority()
+        parsed
     })
 }
 
