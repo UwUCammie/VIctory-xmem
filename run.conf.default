@@ -98,5 +98,17 @@ VICTORY_PLACED_COPIED=
 # Keep individual GPU-written mips through deferred uploads.
 VICTORY_KEEP_GPU_WRITTEN=
 
+# Frame interval override in ms (0: uncapped; unset: title's own 30 fps cap).
+# choices: 0|16.67|33.33
+VICTORY_FRAME_INTERVAL_MS=
+
+# Disable RADV Smart Access Memory (1: nosam, default; 0: allow full Resizable BAR).
+# choices: 1|0
+RADV_NOSAM=
+
+# systemd MemorySwapMax for the game scope (default 2G; 0 disables swap).
+# choices: 2G|0
+SWAP_MAX=
+
 # No sound.
 MUTE=
