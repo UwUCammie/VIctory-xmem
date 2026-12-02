@@ -326,6 +326,61 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+/// Whether the periodic [`sweep`] runs on a thread of its own at below-normal
+/// priority without settling in-flight submissions first
+/// (`VICTORY_SWEEP_ASYNC=1`; off by default). On the submitting thread, every
+/// 1.5 s while flights are in the air it drained the card's line and ran the
+/// sweep synchronously (15-45 ms stalls in open-world streaming). Every callee
+/// of [`sweep`] already guards its own tables and only retires objects that no
+/// list or descriptor slot holds.
+fn sweep_async() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_ASYNC").is_some_and(|v| v == "1"))
+}
+
+/// Wakes the `victory-sweep` thread to run [`sweep`] once without waiting for
+/// it. Returns `false` if the worker thread could not be started.
+fn sweep_beside() -> bool {
+    static DUE: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+    static UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let worker = || {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            };
+            // SAFETY: this thread's own priority.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+            loop {
+                let mut due = DUE.0.lock().unwrap_or_else(|e| e.into_inner());
+                while !*due {
+                    due = DUE.1.wait(due).unwrap_or_else(|e| e.into_inner());
+                }
+                *due = false;
+                drop(due);
+                let _sweeping = crate::timeline::span("the sweep, beside");
+                sweep();
+            }
+        };
+        match std::thread::Builder::new()
+            .name("victory-sweep".into())
+            .spawn(worker)
+        {
+            Ok(_) => UP.store(true, Ordering::Release),
+            Err(e) => tracing::warn!(
+                error = %e,
+                "no thread for the sweep: falling back to the submitting thread"
+            ),
+        }
+    });
+    if !UP.load(Ordering::Acquire) {
+        return false;
+    }
+    *DUE.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    DUE.1.notify_one();
+    true
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
@@ -4076,7 +4131,18 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
+        if sweep_async() {
+            let now = now_ms();
+            if now > SWEPT.load(Ordering::Relaxed) + 1500 {
+                SWEPT.store(now, Ordering::Relaxed);
+                if !sweep_beside() {
+                    if behind {
+                        self.settle(WHY_SYNC);
+                    }
+                    sweep();
+                }
+            }
+        } else if !behind {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
