@@ -327,6 +327,26 @@ pub(crate) fn enabled() -> bool {
     API.get().is_some() && !proxy_failed()
 }
 
+fn parse_sync_interval(value: Option<&str>) -> u32 {
+    match value.map(str::trim) {
+        Some("0") => 0,
+        _ => 1,
+    }
+}
+
+/// DXGI `Present` sync interval when FidelityFX frame generation is active.
+/// Defaults to `1` so the proxy paces generated frames against vblank; set
+/// `VICTORY_FIDELITYFX_FRAMEGEN_SYNC=0` to present with interval `0`.
+pub(crate) fn sync_interval(generated: bool) -> u32 {
+    if !generated {
+        return 0;
+    }
+    static INTERVAL: OnceLock<u32> = OnceLock::new();
+    *INTERVAL.get_or_init(|| {
+        parse_sync_interval(std::env::var("VICTORY_FIDELITYFX_FRAMEGEN_SYNC").ok().as_deref())
+    })
+}
+
 static ARMED: AtomicBool = AtomicBool::new(false);
 static PROXY_FAILED: AtomicBool = AtomicBool::new(false);
 
@@ -1289,5 +1309,15 @@ mod tests {
             find_provider(query, SWAPCHAIN_CREATE, null_mut(), b"3."),
             Some(32)
         );
+    }
+
+    #[test]
+    fn sync_interval_defaults_to_one_and_accepts_zero() {
+        assert_eq!(parse_sync_interval(None), 1);
+        assert_eq!(parse_sync_interval(Some("")), 1);
+        assert_eq!(parse_sync_interval(Some("1")), 1);
+        assert_eq!(parse_sync_interval(Some("0")), 0);
+        assert_eq!(parse_sync_interval(Some(" 0 ")), 0);
+        assert_eq!(sync_interval(false), 0);
     }
 }

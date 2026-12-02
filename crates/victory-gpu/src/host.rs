@@ -8198,8 +8198,12 @@ impl Host {
             let timing = crate::framegen::PresentTiming::enabled();
             let adaptive = crate::um::residency::adaptive();
             let started = (timing || adaptive).then(std::time::Instant::now);
-            // The proxy paces generated frames against the display.
-            let status = p.swap_chain.Present(u32::from(generated), DXGI_PRESENT(0));
+            // The proxy paces generated frames against the display unless
+            // VICTORY_FIDELITYFX_FRAMEGEN_SYNC=0 disables vblank pacing.
+            let status = p.swap_chain.Present(
+                crate::framegen::sync_interval(generated),
+                DXGI_PRESENT(0),
+            );
             if let Some(started) = started {
                 if adaptive && status == windows::Win32::Foundation::S_OK {
                     if let Some(last) = p.last_present.replace(started) {

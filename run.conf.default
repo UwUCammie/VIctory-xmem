@@ -78,6 +78,9 @@ VICTORY_FSR_4K=
 # AMD frame generation on top of FSR 4.
 VICTORY_FIDELITYFX_FRAMEGEN=
 
+# Sync interval for frame-generated presents (1: vblank-paced; 0: immediate).
+VICTORY_FIDELITYFX_FRAMEGEN_SYNC=1
+
 # Separate 4K HUD plane, including with host FSR.
 # choices: 3840x2160
 VICTORY_UI_PLANE=
