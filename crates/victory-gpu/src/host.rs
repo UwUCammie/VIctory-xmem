@@ -2969,12 +2969,29 @@ fn land() {
     }
 }
 
+/// Whether the submitting thread leaves landed host lists to the helper thread
+/// (`victory-late-wait`) instead of resetting them after each submission sent
+/// ahead (`VICTORY_LAND_ASIDE=0` restores resetting on the submitting thread).
+fn land_aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_ASIDE").is_none_or(|v| v != "0"))
+}
+
+/// Set once `victory-late-wait` is up and serving `LINE_MOVED`.
+static LATE_HELPER_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// With [`land_aside`]: if more than this many flights are ready to land past
+/// `BURY_LAG`, the submitting thread lands them itself so the list pool cannot
+/// drain while the helper is delayed.
+const LAND_ASIDE_MOST: usize = 64;
+
 /// The thread that, whenever flights have landed ([`relay_worker`] pokes
 /// it), resets their lists and looks at what queues stand at: both take locks
 /// that a thread waiting for a landing may hold, so the landing thread
 /// leaves them to this one.
 fn late_helper() {
     crate::cores::keep_on_fast_cores("victory-late-wait");
+    LATE_HELPER_UP.store(true, Ordering::Release);
     loop {
         {
             let mut line = line();
@@ -3839,14 +3856,16 @@ impl Host {
             return;
         };
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
-        let most = {
+        let (most, ready) = {
             let mut line = line();
             let Line {
                 line: items,
                 written,
                 lists: flying,
+                landed,
                 ..
             } = &mut *line;
+            let ready = landed.len().saturating_sub(BURY_LAG as usize);
             join_ranges(written, sent.texture_back_ranges.iter().copied());
             *flying += order.len();
             items.push(Late::Run(Flight {
@@ -3862,7 +3881,7 @@ impl Host {
                     .into_iter()
                     .map(|(at, what, bytes)| Late::Write(at, what, bytes)),
             );
-            *flying >= LATE_MOST
+            (*flying >= LATE_MOST, ready)
         };
         LATE_SENT[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -3875,6 +3894,9 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
+        if land_aside() && LATE_HELPER_UP.load(Ordering::Acquire) && ready <= LAND_ASIDE_MOST {
+            return;
+        }
         let _landing = crate::timeline::span("landed lists reset and given back");
         land();
     }
