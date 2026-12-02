@@ -39,7 +39,17 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
 /// Words after which a stream is handed to the translating threads.
 const CHUNK: usize = 1024;
-const THREADS: usize = 10;
+const DEFAULT_THREADS: usize = 10;
+const MAX_THREADS: usize = 32;
+
+fn configured_threads() -> usize {
+    let default = std::thread::available_parallelism()
+        .map_or(DEFAULT_THREADS, |n| n.get().min(DEFAULT_THREADS));
+    std::env::var("VICTORY_THIN_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(default, |n| n.clamp(1, MAX_THREADS))
+}
 
 /// Whether list calls are only written down.
 pub(crate) fn on() -> bool {
@@ -315,8 +325,8 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
-    let threads = std::thread::available_parallelism().map_or(THREADS, |n| n.get().min(THREADS));
-    let priority: Option<i32> = Some(-1);
+    let threads = configured_threads();
+    let priority: Option<i32> = Some(crate::cores::lists_priority().unwrap_or(-1));
     for i in 0..threads {
         let worker = move || {
             if let Some(p) = priority {

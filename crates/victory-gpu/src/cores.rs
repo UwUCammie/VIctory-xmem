@@ -178,6 +178,54 @@ fn fast_sets(sets: &[(u32, u8, u8)]) -> Vec<u32> {
     fast_by_cache(sets, L3.get_or_init(l3_of_sets))
 }
 
+/// Parses a Windows `SetThreadPriority` value from an environment variable:
+/// only standard priority levels (`-15`, `-2..=2`, `15`) are accepted.
+fn parse_priority(raw: &str) -> Option<i32> {
+    match raw.trim().parse::<i32>().ok()? {
+        p @ (-15 | -2..=2 | 15) => Some(p),
+        _ => None,
+    }
+}
+
+/// Optional priority for frame-critical host threads (`victory-submit`,
+/// `victory-relay`, `victory-late-wait`, `victory-heap-sync`) from
+/// `VICTORY_FRAME_PRIORITY` (e.g. `15` = `THREAD_PRIORITY_TIME_CRITICAL`,
+/// `2` = `HIGHEST`). Unset: leaves each thread's existing priority unchanged.
+pub(crate) fn frame_priority() -> Option<i32> {
+    static PRIORITY: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *PRIORITY.get_or_init(|| {
+        let raw = std::env::var("VICTORY_FRAME_PRIORITY").ok()?;
+        let parsed = parse_priority(&raw);
+        if parsed.is_none() && !raw.trim().is_empty() {
+            tracing::warn!(
+                value = raw,
+                "VICTORY_FRAME_PRIORITY ignored: expected one of -15, -2, -1, 0, 1, 2, 15"
+            );
+        }
+        parsed
+    })
+}
+
+/// Optional priority for list-translating worker threads (`victory-list-*`):
+/// `VICTORY_LISTS_PRIORITY`, falling back to `VICTORY_FRAME_PRIORITY`, else
+/// `None` (keeps the default `BELOW_NORMAL = -1`).
+pub(crate) fn lists_priority() -> Option<i32> {
+    static PRIORITY: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *PRIORITY.get_or_init(|| {
+        if let Ok(raw) = std::env::var("VICTORY_LISTS_PRIORITY") {
+            let parsed = parse_priority(&raw);
+            if parsed.is_none() && !raw.trim().is_empty() {
+                tracing::warn!(
+                    value = raw,
+                    "VICTORY_LISTS_PRIORITY ignored: expected one of -15, -2, -1, 0, 1, 2, 15"
+                );
+            }
+            return parsed;
+        }
+        frame_priority()
+    })
+}
+
 /// Asks the system to run the calling thread on the fast cores only, where
 /// the processor has two kinds: the threads a frame waits for one by one,
 /// and those they share their work with. Not those that work beside the rest
@@ -188,8 +236,19 @@ fn fast_sets(sets: &[(u32, u8, u8)]) -> Vec<u32> {
 /// of it is free.) The title's threads are not asked for.
 pub(crate) fn keep_on_fast_cores(what: &str) {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThreadId, OpenThread, SetThreadSelectedCpuSets, THREAD_SET_LIMITED_INFORMATION,
+        GetCurrentThread, GetCurrentThreadId, OpenThread, SetThreadPriority,
+        SetThreadSelectedCpuSets, THREAD_SET_LIMITED_INFORMATION,
     };
+    if let Some(priority) = frame_priority() {
+        // SAFETY: adjusts only this calling thread's Windows scheduling priority.
+        if unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0 {
+            tracing::info!(
+                what,
+                priority,
+                "thread priority raised (VICTORY_FRAME_PRIORITY)"
+            );
+        }
+    }
     static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
     let (fast, of) = FAST.get_or_init(|| {
         let sets = cpu_sets();
@@ -281,5 +340,16 @@ mod tests {
             .chain((16..24).map(|n| (n, 0, n as u8)))
             .collect();
         assert_eq!(fast_sets(&sets), (0..16).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn parse_priority_accepts_only_valid_windows_levels() {
+        for p in [-15, -2, -1, 0, 1, 2, 15] {
+            assert_eq!(parse_priority(&p.to_string()), Some(p));
+        }
+        assert_eq!(parse_priority(" 15 "), Some(15));
+        for bad in ["", "3", "14", "-3", "16", "high"] {
+            assert_eq!(parse_priority(bad), None);
+        }
     }
 }
