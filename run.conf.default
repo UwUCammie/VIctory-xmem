@@ -58,6 +58,9 @@ VICTORY_PAGE_ADAPTIVE=
 # Drain occupied texture blocks under VRAM pressure.
 VICTORY_POOL_MOVE=
 
+# Run periodic resource sweeps on a low-priority background thread (no GPU settle).
+VICTORY_SWEEP_ASYNC=
+
 # 0: the CPU reads title memory on the card itself (about 100 MB/s).
 VICTORY_CARD_PULL=
 
